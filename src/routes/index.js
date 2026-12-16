@@ -7,13 +7,14 @@
      /kanban      quadro de tarefas
      /eventos     agenda
      /resumo      indicadores calculados
+     /planilha    planilha ao vivo (SharePoint via Microsoft Graph)
    ========================================================= */
 import { Router } from "express";
 import { prisma } from "../db.js";
 import { publicMeta } from "../modules.js";
 import { MAX_ROWS } from "../crud.js";
 import { seed } from "../../prisma/seed.js";
-import { authApi, carregarUsuario, exigirAdmin, exigirLogin, nivelAcesso, podeVer, usuarioPublico } from "../auth.js";
+import { authApi, carregarUsuario, exigirAdmin, exigirLogin, exigirTela, nivelAcesso, podeVer, usuarioPublico } from "../auth.js";
 import { configPublica, registrar } from "../config.js";
 import { errorHandler, httpError } from "../lib/http.js";
 import { adminApi } from "./admin.js";
@@ -21,6 +22,7 @@ import { dadosApi } from "./dados.js";
 import { kanbanApi } from "./kanban.js";
 import { eventosApi } from "./eventos.js";
 import { resumosApi } from "./resumos.js";
+import { planilhaApi } from "./planilha.js";
 
 export const api = Router();
 
@@ -71,6 +73,7 @@ api.use("/admin", adminApi);
 api.use("/kanban", kanbanApi);
 api.use("/eventos", eventosApi);
 api.use("/resumo", resumosApi);
+api.use("/planilha", exigirTela("planilha-ao-vivo"), planilhaApi);
 api.use(dadosApi);
 
 api.use((req, res) => res.status(404).json({ error: "Rota não encontrada" }));

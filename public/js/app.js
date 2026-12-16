@@ -218,6 +218,7 @@ const App = {
     const views = {
       table: renderTableView, kanban: renderKanbanView, report: renderReportView,
       indicators: renderIndicatorsView, "sla-dashboard": renderSlaDashboardView, week: renderWeekView,
+      "spreadsheet-live": renderPlanilhaView,
       users: renderUsersView, profiles: renderProfilesView, activity: renderActivityView, settings: renderSettingsView,
     };
     const view = views[item.type];

@@ -33,6 +33,7 @@ const ICONS = {
   upload: `<path d="M10 13V3.5M6 7l4-4 4 4"/><path d="M3.5 14.5v2h13v-2"/>`,
   download: `<path d="M10 3v9.5M6 9l4 4 4-4"/><path d="M3.5 14.5v2h13v-2"/>`,
   eye: `<path d="M2 10s3-5.5 8-5.5S18 10 18 10s-3 5.5-8 5.5S2 10 2 10z"/><circle cx="10" cy="10" r="2.4"/>`,
+  sheet: `<rect x="3" y="3" width="14" height="14" rx="2"/><path d="M3 7.5h14M3 12h14M8 7.5V17"/>`,
   mail: `<rect x="2.5" y="4.5" width="15" height="11" rx="2"/><path d="M3 5.5l7 5.5 7-5.5"/>`,
 };
 

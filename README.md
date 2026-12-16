@@ -154,6 +154,10 @@ O contêiner aplica as migrações ao iniciar e expõe `/healthz` para o health 
 | `APP_TZ` | Fuso para "hoje" em vencimentos e prazos (padrão `America/Sao_Paulo`) |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NOME` | Conta do administrador inicial, criada se não existir. **Obrigatório em produção.** A senha só vale na criação. |
 | `ALLOW_DEMO_RESET` | `true` mostra o botão "Restaurar dados de exemplo" (apaga o banco). Use `false` em produção. |
+| `MS_TENANT_ID` / `MS_CLIENT_ID` / `MS_CLIENT_SECRET` | Aplicativo do Azure AD usado pela *Planilha ao vivo* (veja abaixo) |
+| `PLANILHA_URL` ou `PLANILHA_SITE` + `PLANILHA_CAMINHO` | Onde está o Excel no SharePoint |
+| `PLANILHA_ARQUIVO` | `.xlsx` local, para testar a tela sem SharePoint |
+| `PLANILHA_ABA` / `PLANILHA_INTERVALO` | Aba aberta por padrão e segundos entre verificações (padrão 60) |
 
 Nome do painel, cor, cadastro público, perfil padrão e validade dos convites ficam no banco e são alterados pela tela *Administração → Configurações*.
 
@@ -175,7 +179,34 @@ Nome do painel, cor, cadastro público, perfil padrão e validade dos convites f
 | GET / POST / PUT / DELETE | `/api/admin/perfis[/:id]` | Perfis de acesso (só admin) |
 | GET / PUT | `/api/admin/config` | Configurações do painel (só admin) |
 | GET | `/api/admin/atividades?tela=&antes=` | Histórico de alterações (só admin) |
+| GET | `/api/planilha?aba=&filtros=&atualizar=1` | Planilha ao vivo: registros e métricas de cada coluna |
 | GET | `/healthz` | Verifica servidor e banco |
+
+## Planilha ao vivo
+
+A tela *Geral → Planilha ao vivo* acompanha um Excel do SharePoint. Cada coluna é tratada como uma questão e ganha métricas conforme o tipo detectado:
+
+| Tipo | Quando | Métricas |
+|---|---|---|
+| Escolha | poucas respostas diferentes (ex.: Sim/Não, notas de 1 a 5) | quantidade e % de cada resposta |
+| Múltipla escolha | respostas separadas por `;` (padrão do Microsoft Forms) | quantidade e % de cada opção |
+| Número | valores numéricos | média, mediana, soma, mínimo e máximo |
+| Data | datas | primeira, última e registros por mês |
+| Texto livre | respostas abertas | preenchidas e diferentes |
+
+Clicar numa resposta filtra todas as questões por ela. A tela se atualiza sozinha; o servidor consulta o arquivo no máximo a cada `PLANILHA_INTERVALO` segundos e só baixa de novo quando ele mudou. **Nada da planilha é gravado no banco**: fica só em memória.
+
+**Configuração (Azure AD / Entra ID)**
+
+1. Registre um aplicativo e crie um *client secret*.
+2. Dê a permissão de **aplicativo** `Sites.Selected` do Microsoft Graph (com consentimento do administrador) e libere leitura no site da planilha:
+   `POST https://graph.microsoft.com/v1.0/sites/{site-id}/permissions` com `{"roles":["read"],"grantedToIdentities":[{"application":{"id":"<client-id>","displayName":"Painel de Gestão"}}]}`.
+   Alternativa mais ampla: `Files.Read.All` ou `Sites.Read.All`.
+3. Preencha `MS_TENANT_ID`, `MS_CLIENT_ID`, `MS_CLIENT_SECRET` e o local do arquivo:
+   - com `Sites.Selected`, prefira `PLANILHA_SITE` (`empresa.sharepoint.com:/sites/Equipe`) + `PLANILHA_CAMINHO` (caminho dentro da biblioteca *Documentos*);
+   - com permissões amplas, basta o link de compartilhamento em `PLANILHA_URL`.
+
+Sem essas variáveis, a tela mostra o que falta configurar. Quem pode vê-la é definido em *Perfis de acesso*, como nas demais telas.
 
 ## Acesso de colaboradores
 

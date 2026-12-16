@@ -403,6 +403,11 @@ export const MODULES = [
     desc: "Agenda semanal com os compromissos dos três módulos.",
     type: "week",
   },
+  {
+    key: "planilha-ao-vivo", group: "geral", label: "Planilha ao vivo", icon: "sheet", accent: "teal",
+    desc: "Relatório em Excel do SharePoint acompanhado em tempo real, com as métricas de cada questão.",
+    type: "spreadsheet-live",
+  },
 ];
 
 /* ---------- helpers ---------- */
