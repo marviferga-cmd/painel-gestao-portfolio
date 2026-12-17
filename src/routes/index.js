@@ -7,7 +7,7 @@
      /kanban      quadro de tarefas
      /eventos     agenda
      /resumo      indicadores calculados
-     /planilha    planilha ao vivo (SharePoint via Microsoft Graph)
+     /planilha    planilha ao vivo (envio pelo OneDrive sincronizado ou Microsoft Graph)
    ========================================================= */
 import { Router } from "express";
 import { prisma } from "../db.js";
@@ -22,12 +22,13 @@ import { dadosApi } from "./dados.js";
 import { kanbanApi } from "./kanban.js";
 import { eventosApi } from "./eventos.js";
 import { resumosApi } from "./resumos.js";
-import { planilhaApi } from "./planilha.js";
+import { planilhaApi, planilhaEnvioApi } from "./planilha.js";
 
 export const api = Router();
 
 /* login/cadastro ficam abertos; todo o resto exige sessão */
 api.use("/auth", authApi);
+api.use("/planilha/envio", planilhaEnvioApi); // computador de envio: chave própria, sem sessão
 api.use(carregarUsuario, exigirLogin);
 
 const allowReset = () => process.env.ALLOW_DEMO_RESET === "true";

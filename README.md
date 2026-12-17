@@ -154,7 +154,8 @@ O contêiner aplica as migrações ao iniciar e expõe `/healthz` para o health 
 | `APP_TZ` | Fuso para "hoje" em vencimentos e prazos (padrão `America/Sao_Paulo`) |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NOME` | Conta do administrador inicial, criada se não existir. **Obrigatório em produção.** A senha só vale na criação. |
 | `ALLOW_DEMO_RESET` | `true` mostra o botão "Restaurar dados de exemplo" (apaga o banco). Use `false` em produção. |
-| `MS_TENANT_ID` / `MS_CLIENT_ID` / `MS_CLIENT_SECRET` | Aplicativo do Azure AD usado pela *Planilha ao vivo* (veja abaixo) |
+| `PLANILHA_TOKEN` | Chave do computador que envia a planilha da *Planilha ao vivo* (veja abaixo) |
+| `MS_TENANT_ID` / `MS_CLIENT_ID` / `MS_CLIENT_SECRET` | Aplicativo do Azure AD, se a *Planilha ao vivo* for ler direto do SharePoint |
 | `PLANILHA_URL` ou `PLANILHA_SITE` + `PLANILHA_CAMINHO` | Onde está o Excel no SharePoint |
 | `PLANILHA_ARQUIVO` | `.xlsx` local, para testar a tela sem SharePoint |
 | `PLANILHA_ABA` / `PLANILHA_INTERVALO` | Aba aberta por padrão e segundos entre verificações (padrão 60) |
@@ -179,24 +180,41 @@ Nome do painel, cor, cadastro público, perfil padrão e validade dos convites f
 | GET / POST / PUT / DELETE | `/api/admin/perfis[/:id]` | Perfis de acesso (só admin) |
 | GET / PUT | `/api/admin/config` | Configurações do painel (só admin) |
 | GET | `/api/admin/atividades?tela=&antes=` | Histórico de alterações (só admin) |
-| GET | `/api/planilha?aba=&filtros=&atualizar=1` | Planilha ao vivo: registros e métricas de cada coluna |
+| GET | `/api/planilha?aba=&filtros=&atualizar=1` | Planilha ao vivo: indicadores, registros e métricas de cada coluna |
+| GET | `/api/planilha/eventos` | Eventos (SSE) avisando que chegou uma versão nova |
+| POST | `/api/planilha/arquivo` | Admin envia o .xlsx pela tela |
+| GET / POST | `/api/planilha/envio` | Computador de envio (chave `PLANILHA_TOKEN`): versão atual / novo arquivo |
 | GET | `/healthz` | Verifica servidor e banco |
 
 ## Planilha ao vivo
 
-A tela *Geral → Planilha ao vivo* acompanha um Excel do SharePoint. Cada coluna é tratada como uma questão e ganha métricas conforme o tipo detectado:
+A tela *Geral → Planilha ao vivo* acompanha um Excel do SharePoint e se atualiza sozinha, na hora, quando ele muda (eventos SSE). **Nada da planilha é gravado no banco**: fica só em memória.
+
+Se o arquivo tiver um quadro de indicadores (colunas *Indicador*, faixas de *Meta*/*Pontuação*, *Valor atingido* e *Pontuação aplicada*, como uma aba de IMR), ele aparece no topo: um cartão por indicador com valor, meta, pontos e situação (na meta, atenção, fora da meta), agrupados por serviço, mais os totais e o abatimento.
+
+Abaixo, o detalhamento de qualquer aba. O cabeçalho é encontrado mesmo fora da linha 1, com células mescladas ou em duas linhas. Cada coluna é uma questão e ganha métricas conforme o tipo detectado:
 
 | Tipo | Quando | Métricas |
 |---|---|---|
 | Escolha | poucas respostas diferentes (ex.: Sim/Não, notas de 1 a 5) | quantidade e % de cada resposta |
 | Múltipla escolha | respostas separadas por `;` (padrão do Microsoft Forms) | quantidade e % de cada opção |
 | Número | valores numéricos | média, mediana, soma, mínimo e máximo |
+| Percentual / Tempo | células com formato `%` ou `h:mm:ss` | as mesmas, já formatadas |
 | Data | datas | primeira, última e registros por mês |
 | Texto livre | respostas abertas | preenchidas e diferentes |
 
-Clicar numa resposta filtra todas as questões por ela. A tela se atualiza sozinha; o servidor consulta o arquivo no máximo a cada `PLANILHA_INTERVALO` segundos e só baixa de novo quando ele mudou. **Nada da planilha é gravado no banco**: fica só em memória.
+Clicar numa resposta filtra todas as questões por ela.
 
-**Configuração (Azure AD / Entra ID)**
+**Envio pelo OneDrive (padrão, sem Azure)**
+
+1. No servidor, configure `PLANILHA_TOKEN` com uma chave longa e aleatória.
+2. No computador que tem a pasta do SharePoint sincronizada pelo OneDrive, crie `.env.agente` na pasta do projeto (`PAINEL_URL`, `PLANILHA_TOKEN`, `PLANILHA_LOCAL` e, se `PLANILHA_LOCAL` for uma pasta, `PLANILHA_PADRAO`; veja `.env.example`).
+3. Rode `npm run planilha:enviar`. O script envia na hora em que o arquivo muda, confere a cada 5 s e, a cada 30 s, pergunta ao painel qual versão ele tem (se o servidor reiniciou, reenvia sozinho). Log em `%TEMP%\painel-planilha.log`.
+4. Para iniciar junto com o Windows, coloque um atalho na pasta *Inicializar* (`shell:startup`).
+
+O atraso total é o do OneDrive trazer a alteração do SharePoint para o computador (em geral segundos) mais 1–2 s. Com o computador desligado, a tela mostra a última versão recebida e avisa que está sem contato. Admins também podem enviar o .xlsx pela própria tela.
+
+**Leitura direta pelo Microsoft Graph (opcional, Azure AD / Entra ID)**
 
 1. Registre um aplicativo e crie um *client secret*.
 2. Dê a permissão de **aplicativo** `Sites.Selected` do Microsoft Graph (com consentimento do administrador) e libere leitura no site da planilha:

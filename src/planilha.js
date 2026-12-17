@@ -1,46 +1,115 @@
 /* =========================================================
    PLANILHA AO VIVO — fonte dos dados
-   Lê um .xlsx do SharePoint/OneDrive pelo Microsoft Graph (ou de um
-   arquivo local, para testes) e guarda o resultado SÓ EM MEMÓRIA:
-   nada da planilha é gravado no banco.
+   Guarda a planilha SÓ EM MEMÓRIA (nada vai para o banco) e avisa as telas
+   abertas assim que ela muda (eventos SSE em routes/planilha.js).
 
-   A cada PLANILHA_INTERVALO segundos (no máximo) o servidor consulta
-   o eTag do arquivo; só baixa de novo quando a planilha mudou.
-
-   Variáveis de ambiente
-     MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET   aplicativo do Azure AD (Entra ID)
-     Onde está o arquivo (use UMA das formas):
-       PLANILHA_URL                     link de compartilhamento do SharePoint
-       PLANILHA_SITE + PLANILHA_CAMINHO site ("tenant.sharepoint.com:/sites/STI") e caminho
-                                        dentro da biblioteca padrão ("Pasta/Relatorio.xlsx")
-       PLANILHA_ARQUIVO                 caminho de um .xlsx local (desenvolvimento)
-     PLANILHA_ABA        aba aberta por padrão (senão, a primeira)
-     PLANILHA_INTERVALO  segundos entre verificações (padrão 60, mínimo 15)
+   Três modos, escolhidos pelas variáveis de ambiente:
+     arquivo  PLANILHA_ARQUIVO=caminho.xlsx — lê um arquivo local (desenvolvimento)
+     graph    MS_TENANT_ID + MS_CLIENT_ID + MS_CLIENT_SECRET e PLANILHA_URL
+              (ou PLANILHA_SITE + PLANILHA_CAMINHO) — busca no SharePoint pelo
+              Microsoft Graph a cada PLANILHA_INTERVALO segundos (padrão 60)
+     envio    (padrão) um computador com a pasta do SharePoint sincronizada pelo
+              OneDrive envia o arquivo sempre que ele muda
+              (scripts/enviar-planilha.js, autenticado por PLANILHA_TOKEN);
+              admins também podem enviar o .xlsx pela própria tela
+   PLANILHA_ABA escolhe a aba aberta por padrão.
    ========================================================= */
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import ExcelJS from "exceljs";
-import { lerAba } from "./lib/planilha.js";
+import { lerAba, lerIndicadores } from "./lib/planilha.js";
 
 const GRAPH = "https://graph.microsoft.com/v1.0";
-const TAMANHO_MAX = 30 * 1024 * 1024;
+export const TAMANHO_MAX = 30 * 1024 * 1024;
 
 const env = (k) => process.env[k]?.trim() || "";
 
 export function configPlanilha() {
   const intervalo = Math.max(15, Number(env("PLANILHA_INTERVALO")) || 60);
-  const arquivo = env("PLANILHA_ARQUIVO");
-  if (arquivo) return { modo: "arquivo", arquivo, intervalo, faltando: [] };
-
-  const faltando = ["MS_TENANT_ID", "MS_CLIENT_ID", "MS_CLIENT_SECRET"].filter((k) => !env(k));
-  const temLocal = env("PLANILHA_URL") || (env("PLANILHA_SITE") && env("PLANILHA_CAMINHO"));
-  if (!temLocal) faltando.push("PLANILHA_URL (ou PLANILHA_SITE + PLANILHA_CAMINHO)");
-  return { modo: "graph", intervalo, faltando };
+  if (env("PLANILHA_ARQUIVO")) return { modo: "arquivo", arquivo: env("PLANILHA_ARQUIVO"), intervalo, faltando: [] };
+  const credenciais = ["MS_TENANT_ID", "MS_CLIENT_ID", "MS_CLIENT_SECRET"].filter((k) => env(k));
+  if (credenciais.length) {
+    const faltando = ["MS_TENANT_ID", "MS_CLIENT_ID", "MS_CLIENT_SECRET"].filter((k) => !env(k));
+    if (!env("PLANILHA_URL") && !(env("PLANILHA_SITE") && env("PLANILHA_CAMINHO"))) faltando.push("PLANILHA_URL (ou PLANILHA_SITE + PLANILHA_CAMINHO)");
+    return { modo: "graph", intervalo, faltando };
+  }
+  return { modo: "envio", intervalo, faltando: [], tokenConfigurado: !!env("PLANILHA_TOKEN") };
 }
 
-class ErroPlanilha extends Error {}
+export class ErroPlanilha extends Error {}
 
-/* ---------------- Microsoft Graph ---------------- */
+/* ---------------- estado compartilhado ---------------- */
+
+export const eventos = new EventEmitter();
+eventos.setMaxListeners(0);
+
+export const estado = {
+  abas: null,          // Map(nome → { colunas, formatos, linhas })
+  indicadores: null,   // { aba, secoes, totais } quando o arquivo tem um quadro de IMR
+  hash: null,          // sha256 (envio/arquivo) ou eTag (graph) da versão carregada
+  versao: 0,           // sobe a cada planilha nova: as telas recarregam quando muda
+  atualizadoEm: null,  // quando a versão atual foi carregada
+  verificadoEm: null,  // última verificação/contato bem-sucedido
+  fonte: null,         // { nome, modificadoEm, modificadoPor, webUrl, origem }
+  erro: null,
+};
+
+function publicar(novo) {
+  Object.assign(estado, novo, { versao: estado.versao + 1, atualizadoEm: new Date(), verificadoEm: new Date(), erro: null });
+  eventos.emit("versao", estado.versao);
+}
+
+/* qualquer mudança visível (erro, contato do computador de envio) também avisa as telas */
+function avisar() { eventos.emit("status"); }
+
+/* ---------------- leitura do .xlsx ---------------- */
+
+export async function lerWorkbook(buffer) {
+  const wb = new ExcelJS.Workbook();
+  try { await wb.xlsx.load(buffer); }
+  catch { throw new ErroPlanilha("O arquivo não pôde ser lido como planilha .xlsx."); }
+  const visiveis = wb.worksheets.filter((ws) => ws.state !== "hidden" && ws.state !== "veryHidden");
+  const abas = new Map();
+  let indicadores = null;
+  for (const ws of visiveis) {
+    abas.set(ws.name, lerAba(ws));
+    if (!indicadores) {
+      const q = lerIndicadores(ws);
+      if (q) indicadores = { aba: ws.name, ...q };
+    }
+  }
+  if (!abas.size) throw new ErroPlanilha("A planilha não tem abas visíveis.");
+  return { abas, indicadores };
+}
+
+const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
+
+/* ---------------- modo envio ---------------- */
+
+/* Recebe o arquivo enviado pelo computador (ou por um admin). Mesmo conteúdo = só registra o contato. */
+export async function receberArquivo(buffer, { nome, modificadoEm, origem }) {
+  if (!buffer?.length) throw new ErroPlanilha("Arquivo vazio.");
+  if (buffer.length > TAMANHO_MAX) throw new ErroPlanilha("A planilha passa de 30 MB.");
+  const hash = sha256(buffer);
+  if (hash === estado.hash) { contato(origem); return { mudou: false, versao: estado.versao, hash }; }
+  const lido = await lerWorkbook(buffer);
+  const data = modificadoEm && !Number.isNaN(new Date(modificadoEm).getTime()) ? new Date(modificadoEm) : new Date();
+  publicar({ ...lido, hash, fonte: { nome: nome || "planilha.xlsx", modificadoEm: data, origem: origem || null } });
+  return { mudou: true, versao: estado.versao, hash };
+}
+
+/* O computador de envio confere a cada poucos segundos se o painel tem a versão dele. */
+export function contato(origem) {
+  const antes = estado.verificadoEm;
+  estado.verificadoEm = new Date();
+  if (estado.fonte && origem) estado.fonte.origem = origem;
+  // avisa as telas só quando o contato volta depois de um tempo sem notícias
+  if (!antes || Date.now() - antes > 120e3) avisar();
+}
+
+/* ---------------- modo graph ---------------- */
 
 let token = null;
 
@@ -87,9 +156,7 @@ const CAMPOS = "id,name,eTag,lastModifiedDateTime,lastModifiedBy,webUrl,size,par
 let localizado = null; // { drive, item }
 
 async function metadadosGraph() {
-  if (localizado) {
-    return graph(`/drives/${localizado.drive}/items/${localizado.item}?$select=${CAMPOS}`);
-  }
+  if (localizado) return graph(`/drives/${localizado.drive}/items/${localizado.item}?$select=${CAMPOS}`);
   let meta;
   if (env("PLANILHA_SITE") && env("PLANILHA_CAMINHO")) {
     const caminho = env("PLANILHA_CAMINHO").replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
@@ -101,55 +168,61 @@ async function metadadosGraph() {
   return meta;
 }
 
-/* ---------------- leitura ---------------- */
-
-async function lerWorkbook(buffer) {
-  const wb = new ExcelJS.Workbook();
-  try { await wb.xlsx.load(buffer); }
-  catch { throw new ErroPlanilha("O arquivo não pôde ser lido como planilha .xlsx."); }
-  const abas = wb.worksheets.filter((ws) => ws.state !== "hidden" && ws.state !== "veryHidden");
-  return new Map(abas.map((ws) => [ws.name, lerAba(ws)]));
-}
+/* ---------------- verificação periódica (arquivo / graph) ---------------- */
 
 async function verificar(cfg) {
   if (cfg.modo === "arquivo") {
     const st = await stat(cfg.arquivo).catch(() => { throw new ErroPlanilha(`Arquivo não encontrado: ${cfg.arquivo}`); });
-    const etag = `${st.size}-${st.mtimeMs}`;
-    if (estado.etag === etag) return;
-    estado.abas = await lerWorkbook(await readFile(cfg.arquivo));
-    Object.assign(estado, { etag, atualizadoEm: new Date(), fonte: { nome: path.basename(cfg.arquivo), modificadoEm: st.mtime } });
+    const marca = `${st.size}-${st.mtimeMs}`;
+    if (estado.hash === marca) { estado.verificadoEm = new Date(); return; }
+    const lido = await lerWorkbook(await readFile(cfg.arquivo));
+    publicar({ ...lido, hash: marca, fonte: { nome: path.basename(cfg.arquivo), modificadoEm: st.mtime } });
     return;
   }
   const meta = await metadadosGraph();
-  if (estado.etag === meta.eTag) return;
+  if (estado.hash === meta.eTag) { estado.verificadoEm = new Date(); return; }
   if (meta.size > TAMANHO_MAX) throw new ErroPlanilha("A planilha passa de 30 MB; reduza o arquivo ou separe as abas.");
-  const buffer = await graph(`/drives/${localizado.drive}/items/${localizado.item}/content`, { binario: true });
-  estado.abas = await lerWorkbook(buffer);
-  Object.assign(estado, {
-    etag: meta.eTag,
-    atualizadoEm: new Date(),
+  const lido = await lerWorkbook(await graph(`/drives/${localizado.drive}/items/${localizado.item}/content`, { binario: true }));
+  publicar({
+    ...lido, hash: meta.eTag,
     fonte: { nome: meta.name, webUrl: meta.webUrl, modificadoEm: meta.lastModifiedDateTime, modificadoPor: meta.lastModifiedBy?.user?.displayName ?? null },
   });
 }
 
-/* Estado compartilhado por todos os usuários: uma verificação por intervalo, não uma por tela aberta. */
-const estado = { abas: null, etag: null, atualizadoEm: null, verificadoEm: null, fonte: null, erro: null };
 let emAndamento = null;
+let ultimaTentativa = 0;
 
-/* forcar: o usuário clicou em "Atualizar agora" (ainda assim, no máximo uma vez a cada 10 s) */
-export async function dadosPlanilha({ forcar = false } = {}) {
+/* Uma verificação por intervalo para todos os usuários, não uma por tela aberta.
+   forcar: "Atualizar agora" (ainda assim, no máximo uma vez a cada 10 s). */
+export async function atualizarSeNecessario({ forcar = false } = {}) {
   const cfg = configPlanilha();
-  if (cfg.faltando.length) return { cfg, estado: null };
-  const idade = estado.verificadoEm ? Date.now() - estado.verificadoEm : Infinity;
+  if (cfg.modo === "envio" || cfg.faltando.length) return cfg;
+  const idade = Date.now() - ultimaTentativa;
   if (idade > (forcar ? 10e3 : cfg.intervalo * 1000)) {
-    emAndamento ??= verificar(cfg)
-      .then(() => { estado.erro = null; })
-      .catch((err) => {
+    emAndamento ??= (async () => {
+      ultimaTentativa = Date.now();
+      const erroAntes = estado.erro;
+      try { await verificar(cfg); estado.erro = null; }
+      catch (err) {
         if (!(err instanceof ErroPlanilha)) console.error("Planilha ao vivo:", err);
         estado.erro = err instanceof ErroPlanilha ? err.message : "Falha inesperada ao ler a planilha.";
-      })
-      .finally(() => { estado.verificadoEm = Date.now(); emAndamento = null; });
+      }
+      if (estado.erro !== erroAntes) avisar();
+    })().finally(() => { emAndamento = null; });
     await emAndamento;
   }
-  return { cfg, estado };
+  return cfg;
+}
+
+/* Com alguém olhando a tela (eventos abertos), arquivo/graph são verificados sozinhos. */
+let relogio = null;
+export function acompanhar(ligado) {
+  const cfg = configPlanilha();
+  if (ligado && !relogio && cfg.modo !== "envio") {
+    relogio = setInterval(() => atualizarSeNecessario().catch(() => {}), cfg.intervalo * 1000);
+    relogio.unref();
+  } else if (!ligado && relogio) {
+    clearInterval(relogio);
+    relogio = null;
+  }
 }
