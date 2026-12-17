@@ -161,7 +161,54 @@ export function lerAba(ws) {
 
 const norm = (s) => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
 
-/* Encontra o quadro de indicadores e devolve { secoes, totais } ou null. */
+/* ---------------- meta e folga ----------------
+   "<= 5%", ">=90%", "<=30 segundos", "<= 5 minutos", ">=150" → { op, limite } na unidade
+   do valor (fração para %, segundos para tempo). A folga diz quanto falta para estourar. */
+
+const UNIDADES = [[/^%/, (n) => n / 100], [/^(min|minutos?)/, (n) => n * 60], [/^(h|horas?)\b/, (n) => n * 3600], [/^(s|seg|segundos?)\b/, (n) => n]];
+
+/* todas as comparações de uma faixa: "> 5% e <= 7%" → [{ op: ">", limite: 0.05 }, { op: "<=", limite: 0.07 }] */
+export function lerLimites(texto, formato) {
+  const t = norm(texto).replace(/<\s*=/g, "<=").replace(/>\s*=/g, ">=").replace(/=\s*</g, "<=").replace(/=\s*>/g, ">=");
+  const achados = [...t.matchAll(/(<=|>=|<|>)\s*([\d.,]+)\s*([a-z%]*)/g)];
+  // unidade escrita só no último número ("<95 e >=90%") vale para todos
+  const unidadeGeral = [...achados].reverse().map((m) => m[3]).find((u) => UNIDADES.some(([re]) => re.test(u)));
+  return achados.map((m) => {
+    let n = Number(m[2].replace(/\.(?=\d{3}\b)/g, "").replace(",", "."));
+    const conv = UNIDADES.find(([re]) => re.test(m[3] || unidadeGeral || ""))?.[1];
+    if (conv) n = conv(n);
+    else if (formato === "percentual" && n > 1) n /= 100;
+    return { op: m[1], limite: n };
+  }).filter((x) => Number.isFinite(x.limite));
+}
+
+export function lerMeta(texto, formato) {
+  return lerLimites(texto, formato)[0] ?? null;
+}
+
+/* folga > 0: dentro da meta por essa margem; < 0: estourou.
+   proximidade: folga medida em larguras da 1ª faixa de penalidade ("> 5% e <= 7%" = 2 p.p.);
+   sem essa faixa, em fração do espaço até o extremo (0% ou 100%). */
+export function folgaMeta(valor, meta, formato, faixa = null) {
+  if (typeof valor !== "number" || !meta) return null;
+  const maior = meta.op.startsWith(">");
+  const folga = maior ? valor - meta.limite : meta.limite - valor;
+  if (faixa > 0) return { folga, proximidade: folga / faixa, base: "faixa" };
+  const espaco = maior ? (formato === "percentual" ? 1 - meta.limite : meta.limite) : meta.limite;
+  return { folga, proximidade: espaco > 0 ? folga / espaco : null, base: "espaco" };
+}
+
+const MESES = ["janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"];
+
+/* "RGS e TANS dezembro2026.xlsx" → "2026-12" */
+export function mesDoNome(nome) {
+  const t = norm(nome);
+  const i = MESES.findIndex((m) => t.includes(m));
+  const ano = t.match(/(20\d{2})/)?.[1];
+  return i >= 0 && ano ? `${ano}-${String(i + 1).padStart(2, "0")}` : null;
+}
+
+/* Encontra o quadro de indicadores e devolve { mes, secoes, totais } ou null. */
 export function lerIndicadores(ws) {
   const g = grade(ws);
   const txt = (l, c) => l?.cels.get(c)?.rotulo ?? null;
@@ -178,6 +225,15 @@ export function lerIndicadores(ws) {
     aplicada: acha(cab, /pontuacao aplicada|pontos aplicados/),
   };
   col.pontos = (sub && acha(sub, /^pontuacao$|^pontos$/)) ?? null;
+
+  // "Mês de referência:" no cabeçalho do relatório
+  let mes = null;
+  for (const l of g.slice(0, h)) {
+    const c = acha(l, /mes de referencia/);
+    if (c === undefined) continue;
+    const v = [...l.cels.entries()].find(([k, x]) => k > c && x.v !== null)?.[1]?.v;
+    if (v instanceof Date) mes = v.toISOString().slice(0, 7);
+  }
 
   const secoes = [];
   let secao = null, item = null;
@@ -234,9 +290,19 @@ export function lerIndicadores(ws) {
         : it.pontos === null ? "Sem pontuação"
         : it.pontos === 0 ? "Na meta"
         : it.pontos >= max ? "Fora da meta" : "Atenção";
+      const meta = it.meta ? lerMeta(it.meta, it.formato) : null;
+      const lim2 = it.faixas[1]?.texto ? lerLimites(it.faixas[1].texto, it.formato) : [];
+      const faixa = lim2.length >= 2 ? Math.abs(lim2[1].limite - lim2[0].limite) : null;
+      const f = folgaMeta(it.valor, meta, it.formato, faixa);
+      it.limite = meta ? { op: meta.op, valor: meta.limite } : null;
+      it.folga = f ? f.folga : null;
+      it.faixaPenalidade = faixa;
+      // na meta, mas a menos de meia faixa de penalidade do limite (ou de 25% da sobra, sem faixa)
+      it.perto = it.status === "Na meta" && typeof f?.proximidade === "number" && f.folga >= 0
+        && f.proximidade < (f.base === "faixa" ? 0.5 : 0.25);
     }
   }
-  return { secoes: secoes.filter((s) => s.itens.length), totais };
+  return { mes, secoes: secoes.filter((s) => s.itens.length), totais };
 }
 
 /* ---------------- tipos ---------------- */

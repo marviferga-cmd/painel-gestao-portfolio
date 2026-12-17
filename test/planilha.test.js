@@ -4,8 +4,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import ExcelJS from "exceljs";
-import { analisar, inferirTipo, lerAba, lerIndicadores, valorCelula } from "../src/lib/planilha.js";
-import { atualizarSeNecessario, configPlanilha, estado, eventos, idCompartilhamento, receberArquivo } from "../src/planilha.js";
+import { analisar, folgaMeta, inferirTipo, lerAba, lerIndicadores, lerLimites, lerMeta, mesDoNome, valorCelula } from "../src/lib/planilha.js";
+import { atualizarSeNecessario, configPlanilha, estado, eventos, idCompartilhamento, receberArquivo, resumoHistorico } from "../src/planilha.js";
 
 /* planilha parecida com uma exportação do Microsoft Forms */
 function montarPlanilha() {
@@ -56,8 +56,10 @@ function montarRelatorio() {
 }
 
 /* quadro de indicadores no formato da aba IMR */
-function montarImr() {
+function montarImr({ mes = new Date(Date.UTC(2026, 11, 1)), abandono = 0.0073 } = {}) {
   const ws = new ExcelJS.Workbook().addWorksheet("IMR");
+  ws.getCell("C5").value = "Mês de referência:"; ws.mergeCells("C5:E5");
+  ws.getCell("F5").value = mes; ws.getCell("F5").numFmt = "mmmm, yyyy;@";
   ws.getCell("C7").value = "Serviço de atendimento de 1º nível";
   ws.mergeCells("C7:K7");
   ws.getCell("C8").value = "Nº"; ws.mergeCells("C8:C9");
@@ -68,7 +70,7 @@ function montarImr() {
   ws.getCell("J8").value = "Valor atingido"; ws.mergeCells("J8:J9");
   ws.getCell("K8").value = "Pontuação aplicada"; ws.mergeCells("K8:K9");
   const ind = [
-    [10, 1, "Índice de abandono de chamadas em 20 segundos", ["<= 5%", "> 5% e <= 7%", "> 7%"], 0.0073, "0.00%", { formula: "I10" }],
+    [10, 1, "Índice de abandono de chamadas em 20 segundos", ["<= 5%", "> 5% e <= 7%", "> 7%"], abandono, "0.00%", { formula: "I10" }],
     [13, 2, "Tempo médio na fila de espera", ["<=30 segundos", ">30 e <=35 segundos", "> 35 segundos"], 40 / 86400, "h:mm:ss", { formula: "60", result: 60 }],
     [16, 3, "Índice de chamados com reabertura", ["<=2%", ">2% e <=3%", ">3%"], "--", "0.00%", { formula: "60", result: 60 }],
   ];
@@ -160,6 +162,47 @@ test("lerIndicadores lê o quadro de IMR com seções, faixas, valores e totais"
   assert.equal(c.status, "Sem dados");
 
   assert.deepEqual(q.totais.map((t) => [t.rotulo, t.valor, t.formato]), [["Pontuação Total", 120, "numero"], ["Abatimento a ser aplicado", 0.06, "percentual"]]);
+});
+
+test("lerMeta entende %, segundos, minutos, números e espaços soltos", () => {
+  assert.deepEqual(lerMeta("<= 5%", "percentual"), { op: "<=", limite: 0.05 });
+  assert.deepEqual(lerMeta(">=90%", "percentual"), { op: ">=", limite: 0.9 });
+  assert.deepEqual(lerMeta("> 3% e < = 5%", "percentual"), { op: ">", limite: 0.03 });
+  assert.deepEqual(lerMeta("<=30 segundos", "duracao"), { op: "<=", limite: 30 });
+  assert.deepEqual(lerMeta("<= 5 minutos", "duracao"), { op: "<=", limite: 300 });
+  assert.deepEqual(lerMeta("<95 e >=90%", "percentual"), { op: "<", limite: 0.95 });
+  assert.deepEqual(lerMeta(">=150", "numero"), { op: ">=", limite: 150 });
+  assert.equal(lerMeta("Meta exigida", "numero"), null);
+  assert.deepEqual(lerLimites("<95 e >=90%", "percentual").map((x) => x.limite), [0.95, 0.9]);
+  assert.deepEqual(lerLimites(">30 segundos e <= 35segundos", "duracao").map((x) => x.limite), [30, 35]);
+});
+
+test("folgaMeta mede a margem até o limite nos dois sentidos", () => {
+  const perto = folgaMeta(0.9692, { op: ">=", limite: 0.95 }, "percentual", 0.05);
+  assert.ok(Math.abs(perto.folga - 0.0192) < 1e-9);
+  assert.ok(Math.abs(perto.proximidade - 0.384) < 1e-9);           // 1,92 p.p. de uma faixa de 5 p.p.
+  assert.ok(Math.abs(folgaMeta(0.0154, { op: "<=", limite: 0.02 }, "percentual", 0.02).proximidade - 0.23) < 1e-9);
+  assert.ok(folgaMeta(0.6272, { op: ">=", limite: 0.55 }, "percentual", 0.05).proximidade > 1); // longe: 7,7 p.p.
+  assert.equal(folgaMeta(40, { op: "<=", limite: 30 }, "duracao").folga, -10);
+  assert.equal(folgaMeta(null, { op: "<=", limite: 30 }, "duracao"), null);
+});
+
+test("lerIndicadores marca quem está perto do limite e lê o mês de referência", async () => {
+  const q = lerIndicadores(await relido(montarImr({ abandono: 0.045 })));
+  assert.equal(q.mes, "2026-12");
+  const [a, b] = q.secoes[0].itens;
+  assert.equal(a.status, "Na meta");
+  assert.equal(a.perto, true);                                       // 4,5% com meta de 5%
+  assert.deepEqual(a.limite, { op: "<=", valor: 0.05 });
+  assert.ok(Math.abs(a.folga - 0.005) < 1e-9);
+  assert.equal(b.perto, false);                                      // fora da meta não é "perto"
+  assert.equal(b.folga, -10);
+});
+
+test("mesDoNome lê o mês do nome do arquivo", () => {
+  assert.equal(mesDoNome("RGS  e TANS_N1_N2 dezembro2026.xlsx"), "2026-12");
+  assert.equal(mesDoNome("relatório Março 2027.xlsx"), "2027-03");
+  assert.equal(mesDoNome("relatorio.xlsx"), null);
 });
 
 test("aba comum não é confundida com quadro de indicadores", () => {
@@ -277,6 +320,27 @@ test("receberArquivo detecta o quadro de indicadores do arquivo", async () => {
   await receberArquivo(buf, { nome: "imr.xlsx" });
   assert.equal(estado.indicadores.aba, "IMR");
   assert.equal(estado.indicadores.secoes[0].itens.length, 3);
+});
+
+test("histórico guarda um quadro por mês e resume a evolução", async () => {
+  estado.historico.clear();
+  const nov = montarImr({ mes: new Date(Date.UTC(2026, 10, 1)), abandono: 0.08 });
+  const dez = montarImr({ mes: new Date(Date.UTC(2026, 11, 1)), abandono: 0.01 });
+  const r = await receberArquivo(Buffer.from(await nov.workbook.xlsx.writeBuffer()), { nome: "RGS novembro2026.xlsx", papel: "historico" });
+  assert.equal(r.mudou, true);
+  await receberArquivo(Buffer.from(await dez.workbook.xlsx.writeBuffer()), { nome: "RGS dezembro2026.xlsx" });
+  // reenviar o mesmo conteúdo não muda nada
+  assert.equal((await receberArquivo(Buffer.from(await nov.workbook.xlsx.writeBuffer()), { nome: "RGS novembro2026.xlsx", papel: "historico" })).mudou, false);
+
+  const h = resumoHistorico();
+  assert.deepEqual(h.map((m) => m.mes), ["2026-11", "2026-12"]);
+  assert.equal(h[0].valores[1].valor, 0.08);
+  assert.equal(h[1].valores[1].valor, 0.01);
+  assert.equal(h[1].pontuacao, 120);
+  assert.equal(h[1].abatimento, 0.06);
+  assert.equal(estado.fonte.nome, "RGS dezembro2026.xlsx");          // histórico não troca a planilha atual
+
+  await assert.rejects(receberArquivo(Buffer.from(await montarPlanilha().wb.xlsx.writeBuffer()), { nome: "x.xlsx", papel: "historico" }), /quadro de indicadores/);
 });
 
 test("modo arquivo lê um .xlsx local e ignora abas ocultas", async () => {

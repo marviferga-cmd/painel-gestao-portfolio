@@ -9,7 +9,7 @@ const PL_TIPOS = {
   categoria: "Escolha", multipla: "Múltipla escolha", numero: "Número", percentual: "Percentual",
   duracao: "Tempo", data: "Data", texto: "Texto livre",
 };
-const PL_STATUS = { "Na meta": "ok", "Atenção": "warn", "Fora da meta": "bad", "Sem dados": "neutral", "Sem pontuação": "neutral" };
+const PL_STATUS = { "Na meta": "ok", "Atenção": "serious", "Fora da meta": "bad", "Sem dados": "neutral", "Sem pontuação": "neutral" };
 
 function plNum(n, casas = 2){
   if (n === null || n === undefined || n === "") return "—";
@@ -79,6 +79,7 @@ async function renderPlanilhaView(container){
           <div class="pl-chips" id="plChips"></div>
         </div>
         <div id="plKpis" class="pl-kpis"></div>
+        <div id="plDiario"></div>
         <div class="pl-cards" id="plCards"></div>
       </div>
       <div class="panel table-panel">
@@ -115,6 +116,7 @@ async function renderPlanilhaView(container){
         <button class="pl-chip" data-tirar="${esc(col)}" title="Remover filtro">${esc(col)}: <strong>${esc(val)}</strong> ✕</button>`).join("")
         + (Object.keys(PL.filtros).length ? `<button class="btn btn-sm btn-ghost" data-limpar>Limpar filtros</button>` : `<span class="pl-dica">Clique numa resposta para filtrar todas as questões por ela.</span>`);
       $("plKpis").innerHTML = plKpisHTML(dados);
+      $("plDiario").innerHTML = Object.keys(PL.filtros).length ? "" : plEvolucaoDiariaHTML(dados);
       $("plCards").innerHTML = (dados.metricas || []).map((m, i) => plCardHTML(m, i)).join("")
         || `<div class="empty-state"><strong>Aba vazia</strong><span>Não há dados nesta aba.</span></div>`;
       desenharTabela();
@@ -186,6 +188,14 @@ async function renderPlanilhaView(container){
     if (tirar){ delete PL.filtros[tirar.dataset.tirar]; return atualizar(); }
     if (e.target.closest("[data-limpar]")){ PL.filtros = {}; return atualizar(); }
     if (e.target.closest("[data-enviar]")) return $("plArquivo")?.click();
+    const rel = e.target.closest("[data-relatorio]");
+    if (rel){
+      rel.disabled = true;
+      try { await plRelatorioImr(PL.dados, rel.dataset.relatorio); toast("Relatório gerado"); }
+      catch(err){ toast(err.message || "Não foi possível gerar o relatório", "bad"); }
+      finally { rel.disabled = false; }
+      return;
+    }
     const agora = e.target.closest("[data-agora]");
     if (agora){ agora.disabled = true; await atualizar({ forcar: true }); }
   });
@@ -208,6 +218,7 @@ async function renderPlanilhaView(container){
   });
   $("plBusca").addEventListener("input", (e) => { PL.busca = e.target.value; desenharTabela(); });
 
+  plTooltip(raiz);
   desenhar(d);
   ouvir();
 }
@@ -278,58 +289,306 @@ function plStatusHTML(d, admin){
     </div>`;
 }
 
+/* ---------------- gráficos (SVG, uma série por gráfico, sem eixo duplo) ----------------
+   Barras partem do zero, topo arredondado de 4px, 2px de respiro entre barras; a meta é
+   uma linha tracejada neutra. Cada barra tem uma área de toque do tamanho da coluna
+   com data-tip (tooltip). Cores vêm de classes CSS (tema claro/escuro). */
+
+function plEscala(max){
+  if (!(max > 0)) return 1;
+  const e = 10 ** Math.floor(Math.log10(max));
+  return [1, 2, 2.5, 5, 10].map(m => m * e).find(v => v >= max) ?? max;
+}
+
+/* pontos: [{ rotulo, v, tip }]  ref: [números|null] na mesma ordem (meta)  fmt: v → texto */
+function plBarras(pontos, { fmt = (v) => plNum(v), ref = null, altura = 190, cor = "", eixo = true, largura = 600 } = {}){
+  const W = largura, H = altura, ml = eixo ? 52 : 6, mr = 8, mt = 10, mb = 22;
+  const pw = W - ml - mr, ph = H - mt - mb;
+  const vals = pontos.map(p => p.v).filter(v => typeof v === "number");
+  const refs = (ref || []).filter(v => typeof v === "number");
+  const max = plEscala(Math.max(0, ...vals, ...refs) * 1.08);
+  const y = (v) => mt + ph - (Math.max(0, v) / max) * ph;
+  const n = Math.max(1, pontos.length), slot = pw / n;
+  const bw = Math.max(2, Math.min(26, slot - 2));
+  const cada = Math.ceil(n / 12);
+  let out = "";
+  if (eixo) for (const t of [0, 0.5, 1]){
+    const yy = y(max * t);
+    out += `<line class="plc-grid" x1="${ml}" x2="${W - mr}" y1="${yy}" y2="${yy}"/>`
+      + `<text class="plc-eixo" x="${ml - 6}" y="${yy + 3.5}" text-anchor="end">${esc(fmt(max * t))}</text>`;
+  }
+  pontos.forEach((p, i) => {
+    const cx = ml + slot * i + slot / 2, x = cx - bw / 2;
+    if (typeof p.v === "number" && p.v > 0){
+      const top = y(p.v), base = mt + ph, r = Math.min(4, bw / 2, base - top);
+      out += `<path class="plc-bar ${cor}" d="M${x},${base}V${top + r}Q${x},${top} ${x + r},${top}H${x + bw - r}Q${x + bw},${top} ${x + bw},${top + r}V${base}Z"/>`;
+    }
+    if (i % cada === 0) out += `<text class="plc-eixo" x="${cx}" y="${H - 6}" text-anchor="middle">${esc(p.rotulo)}</text>`;
+  });
+  if (refs.length){
+    const pts = (ref || []).map((v, i) => typeof v === "number" ? `${ml + slot * i + slot / 2},${y(v)}` : null).filter(Boolean);
+    if (pts.length > 1) out += `<polyline class="plc-ref" points="${pts.join(" ")}"/>`;
+    else if (pts.length === 1) out += `<line class="plc-ref" x1="${ml}" x2="${W - mr}" y1="${pts[0].split(",")[1]}" y2="${pts[0].split(",")[1]}"/>`;
+  }
+  out += `<line class="plc-base" x1="${ml}" x2="${W - mr}" y1="${mt + ph}" y2="${mt + ph}"/>`;
+  pontos.forEach((p, i) => { out += `<rect class="plc-hit" x="${ml + slot * i}" y="${mt}" width="${slot}" height="${ph}" data-tip="${esc(p.tip)}"/>`; });
+  return `<svg class="plc" viewBox="0 0 ${W} ${H}" role="img" preserveAspectRatio="xMidYMid meet">${out}</svg>`;
+}
+
+/* barras empilhadas por situação (contagem por mês); status sempre com rótulo na legenda */
+const PL_SITUACOES = [["naMeta", "Na meta", "ok"], ["atencao", "Atenção", "serious"], ["fora", "Fora da meta", "bad"], ["semDados", "Sem dados", "neutral"]];
+function plEmpilhadas(meses, largura = 360){
+  const W = largura, H = 190, ml = 34, mr = 8, mt = 10, mb = 22, pw = W - ml - mr, ph = H - mt - mb;
+  const max = Math.max(1, ...meses.map(m => PL_SITUACOES.reduce((s, [k]) => s + (m[k] || 0), 0)));
+  const slot = pw / Math.max(1, meses.length), bw = Math.min(40, (slot - 8) * 0.6);
+  // laranja e vermelho são parecidos para daltônicos: "Fora da meta" leva hachura e todo segmento tem o número ao lado
+  let out = `<defs><pattern id="plHachura" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="plc-st bad"/><line x1="0" y1="0" x2="0" y2="6" class="plc-hachura"/></pattern></defs>`;
+  for (const t of [0, 0.5, 1]){
+    const yy = mt + ph - t * ph;
+    out += `<line class="plc-grid" x1="${ml}" x2="${W - mr}" y1="${yy}" y2="${yy}"/><text class="plc-eixo" x="${ml - 6}" y="${yy + 3.5}" text-anchor="end">${Math.round(max * t)}</text>`;
+  }
+  meses.forEach((m, i) => {
+    const cx = ml + slot * i + slot / 2, x = cx - bw / 2 - 8;
+    let base = mt + ph, ultimoRot = Infinity;
+    for (const [k, , tom] of PL_SITUACOES){
+      const q = m[k] || 0; if (!q) continue;
+      const h = (q / max) * ph, gap = 2;
+      out += `<rect class="plc-st ${tom}" x="${x}" y="${base - h + gap / 2}" width="${bw}" height="${Math.max(1, h - gap)}" rx="2" ${tom === "bad" ? `style="fill:url(#plHachura)"` : ""}/>`;
+      const ry = Math.min(base - h / 2 + 3.5, ultimoRot - 11);   // rótulos não se sobrepõem
+      out += `<text class="plc-rot" x="${x + bw + 4}" y="${ry}">${q}</text>`;
+      ultimoRot = ry;
+      base -= h;
+    }
+    out += `<text class="plc-eixo" x="${cx}" y="${H - 6}" text-anchor="middle">${esc(plMesCurto(m.mes))}</text>`;
+    out += `<rect class="plc-hit" x="${ml + slot * i}" y="${mt}" width="${slot}" height="${ph}" data-tip="${esc(`${plMesLongo(m.mes)}\n` + PL_SITUACOES.map(([k, rot]) => `${rot}: ${m[k] || 0}`).join("\n"))}"/>`;
+  });
+  return `<svg class="plc" viewBox="0 0 ${W} ${H}" role="img">${out}</svg>`;
+}
+
+/* minilinha de tendência do indicador nos meses (2px, ponto no último mês) */
+function plSpark(valores, limite, fmt, meses){
+  const pts = valores.map((v, i) => ({ v, i })).filter(p => typeof p.v === "number");
+  if (pts.length < 2) return "";
+  const W = 120, H = 30, m = 4;
+  const todos = pts.map(p => p.v).concat(typeof limite === "number" ? [limite] : []);
+  let lo = Math.min(...todos), hi = Math.max(...todos);
+  if (hi === lo){ hi += 1; lo -= 1; }
+  const x = (i) => m + (i / Math.max(1, valores.length - 1)) * (W - 2 * m);
+  const y = (v) => H - m - ((v - lo) / (hi - lo)) * (H - 2 * m);
+  const ult = pts[pts.length - 1];
+  const tip = `Últimos meses:\n` + valores.map((v, i) => `${plMesLongo(meses[i])}: ${typeof v === "number" ? fmt(v) : "—"}`).join("\n");
+  return `<svg class="plc-spark" viewBox="0 0 ${W} ${H}" data-tip="${esc(tip)}" role="img" aria-label="${esc(tip)}">
+    ${typeof limite === "number" ? `<line class="plc-ref" x1="${m}" x2="${W - m}" y1="${y(limite)}" y2="${y(limite)}"/>` : ""}
+    <polyline class="plc-linha" points="${pts.map(p => `${x(p.i)},${y(p.v)}`).join(" ")}"/>
+    <circle class="plc-ponto" cx="${x(ult.i)}" cy="${y(ult.v)}" r="3"/>
+  </svg>`;
+}
+
+const PL_MESES_CURTOS = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+const PL_MESES_LONGOS = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"];
+const plMesCurto = (ym) => ym ? `${PL_MESES_CURTOS[Number(ym.slice(5, 7)) - 1]}/${ym.slice(2, 4)}` : "—";
+const plMesLongo = (ym) => ym ? `${PL_MESES_LONGOS[Number(ym.slice(5, 7)) - 1]}/${ym.slice(0, 4)}` : "—";
+
+/* tooltip único da tela, alimentado por data-tip */
+function plTooltip(raiz){
+  let tip = document.getElementById("plTip");
+  if (!tip){ tip = document.createElement("div"); tip.id = "plTip"; tip.className = "pl-tip"; tip.hidden = true; document.body.appendChild(tip); }
+  const mostrar = (e) => {
+    const alvo = e.target.closest?.("[data-tip]");
+    if (!alvo || !raiz.contains(alvo)){ tip.hidden = true; return; }
+    tip.textContent = alvo.dataset.tip;
+    tip.hidden = false;
+    const r = tip.getBoundingClientRect();
+    let x = e.clientX + 14, y = e.clientY + 14;
+    if (x + r.width > innerWidth - 8) x = e.clientX - r.width - 14;
+    if (y + r.height > innerHeight - 8) y = e.clientY - r.height - 14;
+    tip.style.left = `${x}px`; tip.style.top = `${y}px`;
+    raiz.querySelectorAll(".plc-hit.is-on").forEach(el => el !== alvo && el.classList.remove("is-on"));
+    alvo.classList.add("is-on");
+  };
+  raiz.addEventListener("mousemove", mostrar);
+  raiz.addEventListener("mouseleave", () => { tip.hidden = true; raiz.querySelectorAll(".plc-hit.is-on").forEach(el => el.classList.remove("is-on")); });
+}
+
 /* ---------------- quadro de indicadores (IMR) ---------------- */
+
+function plFolgaTexto(i){
+  if (i.folga === null || i.folga === undefined || !i.limite) return "";
+  const v = Math.abs(i.folga);
+  const t = i.formato === "percentual" ? `${plNum(v * 100, 2)} p.p.` : i.formato === "duracao" ? plDuracao(v) : plNum(v, 2);
+  if (i.folga >= 0) return `folga de ${t}`;
+  return i.limite.op.startsWith(">") ? `faltam ${t}` : `${t} acima do limite`;
+}
+
+/* barra valor × meta: o traço vertical é o limite */
+function plBarraMeta(i){
+  if (typeof i.valor !== "number" || !i.limite) return "";
+  const lim = i.limite.valor, maior = i.limite.op.startsWith(">");
+  let ini = 0, fim;
+  if (maior && i.formato === "percentual"){ ini = Math.max(0, Math.min(i.valor, lim - (1 - lim) * 1.5)); fim = 1; }
+  else fim = Math.max(lim * (maior ? 1.5 : 2), i.valor * 1.1) || 1;
+  const pos = (v) => Math.max(0, Math.min(100, ((v - ini) / (fim - ini)) * 100));
+  return `<div class="pl-meta-bar" aria-hidden="true"><span class="pl-meta-fill" style="width:${pos(i.valor)}%"></span><span class="pl-meta-lim" style="left:${pos(lim)}%"></span></div>`;
+}
 
 function plImrHTML(q){
   const itens = q.secoes.flatMap(s => s.itens);
   const conta = (st) => itens.filter(i => i.status === st).length;
+  const perto = itens.filter(i => i.perto).length;
   const total = (re) => q.totais.find(t => re.test(t.rotulo.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()));
   const pontTotal = total(/^pontuacao total/) ?? total(/^pontuacao/);
   const abat = total(/^abatimento/);
-  const filtros = [["todos", "Todos", itens.length], ["Fora da meta", "Fora da meta", conta("Fora da meta")],
+  const filtros = [["todos", "Todos", itens.length], ["perto", "Perto do limite", perto], ["Fora da meta", "Fora da meta", conta("Fora da meta")],
     ["Atenção", "Atenção", conta("Atenção")], ["Sem dados", "Sem dados", conta("Sem dados")]];
-  const passa = (i) => PL.imrFiltro === "todos" || i.status === PL.imrFiltro;
+  const passa = (i) => PL.imrFiltro === "todos" || (PL.imrFiltro === "perto" ? i.perto : i.status === PL.imrFiltro);
+  const hist = q.historico || [];
+  const mesTitulo = q.mes ? ` · ${plMesLongo(q.mes)}` : "";
 
   return `
     <div class="kpi-row">
-      <div class="kpi accent-green"><div class="value">${conta("Na meta")}<small class="pl-de"> / ${itens.length}</small></div><div class="label">Indicadores na meta</div></div>
-      <div class="kpi accent-amber"><div class="value">${conta("Atenção")}</div><div class="label">Em atenção (1ª faixa)</div></div>
+      <div class="kpi accent-green"><div class="value">${conta("Na meta")}<small class="pl-de"> / ${itens.length}</small></div><div class="label">Na meta</div></div>
+      <div class="kpi accent-amber" title="Na meta, mas com menos de 25% da margem até o limite"><div class="value">${perto}</div><div class="label">Perto do limite</div></div>
+      <div class="kpi accent-orange"><div class="value">${conta("Atenção")}</div><div class="label">Atenção (1ª faixa)</div></div>
       <div class="kpi accent-red"><div class="value">${conta("Fora da meta")}</div><div class="label">Fora da meta</div></div>
-      ${pontTotal ? `<div class="kpi ${pontTotal.valor > 0 ? "accent-red" : "accent-green"}"><div class="value">${plNum(pontTotal.valor, 0)}</div><div class="label">${esc(pontTotal.rotulo)}</div></div>` : ""}
+      ${pontTotal ? `<div class="kpi ${pontTotal.valor > 0 ? "accent-red" : "accent-green"}"><div class="value">${plNum(pontTotal.valor, 0)}</div><div class="label">Pontuação total</div></div>` : ""}
       ${abat ? `<div class="kpi ${abat.valor > 0 ? "accent-red" : "accent-green"}"><div class="value">${plFmt(abat.valor, abat.formato === "percentual" ? "percentual" : "numero") || "0"}</div><div class="label">Abatimento</div></div>` : ""}
     </div>
+    ${hist.length >= 2 ? plEvolucaoHTML(hist) : ""}
     <div class="panel">
       <div class="panel-head">
-        <div><h2>Indicadores do contrato</h2><p>Aba ${esc(q.aba)} · valor atingido, meta e pontuação de cada indicador</p></div>
-        <div class="pl-imr-filtros" role="group" aria-label="Filtrar indicadores">
-          ${filtros.map(([k, rot, n]) => `<button class="chip-tab ${PL.imrFiltro === k ? "active" : ""}" data-imr-filtro="${esc(k)}">${esc(rot)} <span>${n}</span></button>`).join("")}
+        <div><h2>Indicadores do contrato${esc(mesTitulo)}</h2><p>Aba ${esc(q.aba)} · valor atingido, meta, folga e pontuação de cada indicador${hist.length >= 2 ? " · a linha mostra os últimos meses" : ""}</p></div>
+        <div class="panel-actions">
+          <button class="btn btn-sm" data-relatorio="pdf">${iconSVG("download")}Relatório PDF</button>
+          <button class="btn btn-sm" data-relatorio="excel">${iconSVG("download")}Excel</button>
         </div>
+      </div>
+      <div class="chip-tabs" role="group" aria-label="Filtrar indicadores">
+        ${filtros.map(([k, rot, n]) => `<button class="chip-tab ${PL.imrFiltro === k ? "active" : ""}" data-imr-filtro="${esc(k)}">${esc(rot)} <span>${n}</span></button>`).join("")}
       </div>
       ${q.secoes.map(s => {
         const vis = s.itens.filter(passa);
         if (!vis.length) return "";
         return `<section class="pl-secao">
           <h3>${esc(s.titulo)}</h3>
-          <div class="pl-imr-grid">${vis.map(plImrCard).join("")}</div>
+          <div class="pl-imr-grid">${vis.map(i => plImrCard(i, hist)).join("")}</div>
         </section>`;
       }).join("") || `<div class="empty-state" style="padding:28px">Nenhum indicador nessa situação.</div>`}
       ${q.totais.length ? `<div class="pl-totais">${q.totais.map(t => `<span>${esc(t.rotulo)}: <strong>${plFmt(t.valor, t.formato === "percentual" ? "percentual" : "numero") || "0"}</strong></span>`).join("")}</div>` : ""}
     </div>`;
 }
 
-function plImrCard(i){
+function plEvolucaoHTML(hist){
+  const fmtAbat = (v) => `${plNum((v || 0) * 100, 1)}%`;
+  const meses = hist.map(h => h.mes);
+  return `
+    <div class="panel">
+      <div class="panel-head"><div><h2>Evolução mensal</h2><p>${hist.length} meses recebidos · passe o mouse nas barras para ver os valores</p></div></div>
+      <div class="pl-graficos">
+        <figure class="pl-grafico">
+          <figcaption>Pontuação total</figcaption>
+          ${plBarras(hist.map(h => ({ rotulo: plMesCurto(h.mes), v: h.pontuacao, tip: `${plMesLongo(h.mes)}: ${plNum(h.pontuacao ?? 0, 0)} pontos` })), { fmt: (v) => plNum(v, 0), largura: 360 })}
+        </figure>
+        <figure class="pl-grafico">
+          <figcaption>Abatimento aplicado</figcaption>
+          ${plBarras(hist.map(h => ({ rotulo: plMesCurto(h.mes), v: h.abatimento, tip: `${plMesLongo(h.mes)}: ${fmtAbat(h.abatimento)} de abatimento` })), { fmt: fmtAbat, largura: 360 })}
+        </figure>
+        <figure class="pl-grafico">
+          <figcaption>Situação dos indicadores</figcaption>
+          ${plEmpilhadas(hist)}
+          <div class="pl-legenda">${PL_SITUACOES.map(([, rot, tom]) => `<span><i class="plc-chave ${tom}"></i>${rot}</span>`).join("")}</div>
+        </figure>
+      </div>
+      <details class="pl-tabela-hist">
+        <summary>Ver os números em tabela</summary>
+        <div class="table-wrap"><table class="data-table">
+          <thead><tr><th>Mês</th><th>Pontuação</th><th>Abatimento</th><th>Na meta</th><th>Atenção</th><th>Fora da meta</th><th>Sem dados</th></tr></thead>
+          <tbody>${hist.slice().reverse().map(h => `<tr><td>${esc(plMesLongo(h.mes))}</td><td class="mono">${plNum(h.pontuacao ?? 0, 0)}</td><td class="mono">${fmtAbat(h.abatimento)}</td>
+            <td class="mono">${h.naMeta}</td><td class="mono">${h.atencao}</td><td class="mono">${h.fora}</td><td class="mono">${h.semDados}</td></tr>`).join("")}</tbody>
+        </table></div>
+      </details>
+    </div>`;
+}
+
+function plImrCard(i, hist){
   const tom = PL_STATUS[i.status] || "neutral";
   const faixas = i.faixas.map(f => `${f.texto ? f.texto.replace(/\s+/g, " ") : "demais casos"} → ${f.pontos ?? "—"} pts`).join("\n");
+  const folga = plFolgaTexto(i);
+  const meses = (hist || []).map(h => h.mes);
+  const spark = meses.length >= 2 ? plSpark(hist.map(h => h.valores[i.n]?.valor ?? null), i.limite?.valor, (v) => plFmt(v, i.formato), meses) : "";
   return `
-    <article class="pl-imr tone-${tom}" title="${esc(`${i.n}. ${i.nome}\n\nFaixas:\n${faixas}`)}">
+    <article class="pl-imr tone-${i.perto ? "near" : tom}" title="${esc(`${i.n}. ${i.nome}\n\nFaixas:\n${faixas}`)}">
       <header><span class="pl-imr-n">Nº ${esc(i.n)}</span><span class="badge ${tom}">${esc(i.status)}</span></header>
       <h4>${esc(i.nome)}</h4>
-      <div class="pl-imr-valor">${i.valor === null ? "—" : esc(plFmt(i.valor, i.formato))}</div>
+      <div class="pl-imr-linha">
+        <div class="pl-imr-valor">${i.valor === null ? "—" : esc(plFmt(i.valor, i.formato))}</div>
+        ${spark}
+      </div>
+      ${plBarraMeta(i)}
       <footer>
-        <span>Meta <strong>${esc(i.meta || "—")}</strong></span>
+        <span>Meta <strong>${esc(i.meta || "—")}</strong>${folga ? ` · <span class="${i.perto ? "t-perto" : i.folga < 0 ? "t-bad" : ""}">${esc(folga)}</span>` : ""}</span>
         <span class="pl-imr-pts ${i.pontos ? "has-pts" : ""}">${i.pontos === null ? "—" : `${plNum(i.pontos, 0)} pts`}</span>
       </footer>
+      ${i.perto ? `<div class="pl-perto">${iconSVG("alert")}Perto do limite</div>` : ""}
     </article>`;
+}
+
+/* relatório próprio do IMR: uma linha por indicador */
+function plRelatorioImr(d, tipo){
+  const q = d.indicadores;
+  const itens = q.secoes.flatMap(s => s.itens.map(i => ({ ...i, secao: s.titulo })));
+  const conta = (st) => itens.filter(i => i.status === st).length;
+  const dados = {
+    arquivo: `relatorio-imr${q.mes ? `-${q.mes}` : ""}`,
+    grupo: "Planilha ao vivo",
+    titulo: `Relatório de IMR${q.mes ? ` · ${plMesLongo(q.mes)}` : ""}`,
+    subtitulo: `${d.fonte?.nome || "Planilha"} · versão de ${fmtDateTime(d.atualizadoEm)}`,
+    resumo: [
+      ["Indicadores", itens.length, "number"], ["Na meta", conta("Na meta"), "number"],
+      ["Perto do limite", itens.filter(i => i.perto).length, "number"], ["Atenção (1ª faixa)", conta("Atenção"), "number"],
+      ["Fora da meta", conta("Fora da meta"), "number"], ["Sem dados", conta("Sem dados"), "number"],
+      ...q.totais.map(t => [t.rotulo, plFmt(t.valor, t.formato === "percentual" ? "percentual" : "numero") || "0", "text"]),
+    ],
+    colunas: [
+      { label: "Nº", type: "number" }, { label: "Serviço", type: "text" }, { label: "Indicador", type: "text" },
+      { label: "Valor atingido", type: "text" }, { label: "Meta", type: "text" }, { label: "Folga", type: "text" },
+      { label: "Pontos", type: "number" }, { label: "Situação", type: "text" },
+    ],
+    linhas: itens.map(i => [i.n, i.secao, i.nome, i.valor === null ? "—" : plFmt(i.valor, i.formato), i.meta || "—",
+      plFolgaTexto(i) || "—", i.pontos, i.perto ? "Na meta (perto do limite)" : i.status]),
+  };
+  return tipo === "pdf" ? Exporter.pdf(dados) : Exporter.excel(dados);
+}
+
+/* gráficos do dia a dia de uma aba: data + colunas numéricas; "Meta" vira linha de referência */
+function plEvolucaoDiariaHTML(d){
+  const cols = d.colunas || [];
+  const iData = cols.findIndex(c => c.tipo === "data");
+  if (iData < 0) return "";
+  const linhas = (d.linhas || []).filter(l => l[iData]).sort((a, b) => String(a[iData]).localeCompare(String(b[iData])));
+  if (linhas.length < 3) return "";
+  const ehMeta = (c) => /\bmeta\b/i.test(c.nome);
+  const numericas = cols.map((c, i) => ({ ...c, i })).filter(c => ["numero", "percentual", "duracao"].includes(c.tipo));
+  const metas = numericas.filter(ehMeta);
+  const series = numericas.filter(c => !ehMeta(c) && !/^(id|n[ºo°]?|item|coluna [a-z]+)$/i.test(c.nome)).slice(0, 6);
+  if (!series.length) return "";
+  const dia = (v) => String(v).slice(8, 10);
+  return `
+    <div class="pl-diario">
+      <h3>Evolução diária</h3>
+      <div class="pl-graficos">${series.map(c => {
+        const meta = metas.filter(m => m.tipo === c.tipo);
+        const ref = meta.length === 1 ? linhas.map(l => l[meta[0].i]) : null;
+        const f = (v) => plFmt(v, c.tipo) || "0";
+        const pontos = linhas.map(l => ({ rotulo: dia(l[iData]), v: l[c.i],
+          tip: `${plData(l[iData])}\n${c.nome}: ${typeof l[c.i] === "number" ? f(l[c.i]) : "sem valor"}${ref && typeof l[meta[0].i] === "number" ? `\nMeta: ${f(l[meta[0].i])}` : ""}` }));
+        const vals = linhas.map(l => l[c.i]).filter(v => typeof v === "number");
+        const media = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+        return `<figure class="pl-grafico">
+          <figcaption>${esc(c.nome)}<span>${media === null ? "" : `média ${esc(f(media))}`}${ref ? ` · <i class="plc-chave ref"></i>meta` : ""}</span></figcaption>
+          ${plBarras(pontos, { fmt: f, ref, altura: 170 })}
+        </figure>`;
+      }).join("")}</div>
+    </div>`;
 }
 
 /* ---------------- detalhamento por aba ---------------- */

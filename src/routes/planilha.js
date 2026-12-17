@@ -16,7 +16,7 @@ import { analisar } from "../lib/planilha.js";
 import { ValidationError } from "../lib/format.js";
 import { httpError } from "../lib/http.js";
 import {
-  TAMANHO_MAX, acompanhar, atualizarSeNecessario, configPlanilha, contato, ErroPlanilha, estado, eventos, receberArquivo,
+  TAMANHO_MAX, acompanhar, atualizarSeNecessario, configPlanilha, contato, ErroPlanilha, estado, eventos, receberArquivo, resumoHistorico,
 } from "../planilha.js";
 
 export const planilhaApi = Router();
@@ -50,6 +50,7 @@ async function guardar(req, res, origem) {
       nome: cabecalho(req, "X-Arquivo-Nome"),
       modificadoEm: cabecalho(req, "X-Arquivo-Modificado", 40),
       origem,
+      papel: req.get("X-Papel") === "historico" ? "historico" : "atual",
     });
     res.json({ ok: true, ...r });
   } catch (err) {
@@ -75,7 +76,7 @@ planilhaApi.get("/", async (req, res) => {
     atualizadoEm: estado.atualizadoEm,
     verificadoEm: estado.verificadoEm,
     erro: estado.erro,
-    indicadores: estado.indicadores,
+    indicadores: estado.indicadores && { ...estado.indicadores, historico: resumoHistorico() },
   };
   if (!estado.abas) return res.json({ ...base, abas: [] });
 
@@ -139,7 +140,10 @@ planilhaEnvioApi.use(exigirToken);
 
 planilhaEnvioApi.get("/", (req, res) => {
   contato(cabecalho(req, "X-Origem", 80));
-  res.json({ hash: estado.hash, versao: estado.versao, temDados: !!estado.abas });
+  res.json({
+    hash: estado.hash, versao: estado.versao, temDados: !!estado.abas,
+    historico: Object.fromEntries([...estado.historico.entries()].map(([nome, h]) => [nome, h.hash])),
+  });
 });
 
 planilhaEnvioApi.post("/", corpoBinario, async (req, res) => {

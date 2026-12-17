@@ -19,7 +19,7 @@ import { EventEmitter } from "node:events";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import ExcelJS from "exceljs";
-import { lerAba, lerIndicadores } from "./lib/planilha.js";
+import { lerAba, lerIndicadores, mesDoNome } from "./lib/planilha.js";
 
 const GRAPH = "https://graph.microsoft.com/v1.0";
 export const TAMANHO_MAX = 30 * 1024 * 1024;
@@ -54,10 +54,44 @@ export const estado = {
   verificadoEm: null,  // última verificação/contato bem-sucedido
   fonte: null,         // { nome, modificadoEm, modificadoPor, webUrl, origem }
   erro: null,
+  historico: new Map(), // nome do arquivo → { mes, hash, recebidoEm, indicadores } (meses anteriores e o atual)
 };
+
+const MAX_HISTORICO = 12;
+
+/* Guarda só o quadro de indicadores de cada mês (o resto da planilha não é necessário no histórico). */
+function guardarHistorico(nome, hash, indicadores) {
+  if (!indicadores) return;
+  const mes = indicadores.mes ?? mesDoNome(nome);
+  if (!mes) return;
+  for (const [k, v] of estado.historico) if (v.mes === mes && k !== nome) estado.historico.delete(k); // um arquivo por mês
+  estado.historico.set(nome, { mes, hash, recebidoEm: new Date(), indicadores });
+  const ordem = [...estado.historico.entries()].sort((a, b) => b[1].mes.localeCompare(a[1].mes));
+  for (const [k] of ordem.slice(MAX_HISTORICO)) estado.historico.delete(k);
+}
+
+/* Evolução mês a mês para a tela: totais, contagem por situação e o valor de cada indicador. */
+export function resumoHistorico() {
+  const norm = (t) => t.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  return [...estado.historico.values()]
+    .sort((a, b) => a.mes.localeCompare(b.mes))
+    .map(({ mes, indicadores: q }) => {
+      const itens = q.secoes.flatMap((s) => s.itens);
+      const total = (re) => q.totais.find((t) => re.test(norm(t.rotulo)))?.valor ?? null;
+      const conta = (st) => itens.filter((i) => i.status === st).length;
+      return {
+        mes,
+        pontuacao: total(/^pontuacao total/) ?? total(/^pontuacao/),
+        abatimento: total(/^abatimento/),
+        naMeta: conta("Na meta"), atencao: conta("Atenção"), fora: conta("Fora da meta"), semDados: conta("Sem dados"),
+        valores: Object.fromEntries(itens.map((i) => [i.n, { valor: i.valor, pontos: i.pontos, status: i.status }])),
+      };
+    });
+}
 
 function publicar(novo) {
   Object.assign(estado, novo, { versao: estado.versao + 1, atualizadoEm: new Date(), verificadoEm: new Date(), erro: null });
+  if (novo.fonte?.nome) guardarHistorico(novo.fonte.nome, novo.hash, novo.indicadores);
   eventos.emit("versao", estado.versao);
 }
 
@@ -88,11 +122,22 @@ const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
 
 /* ---------------- modo envio ---------------- */
 
-/* Recebe o arquivo enviado pelo computador (ou por um admin). Mesmo conteúdo = só registra o contato. */
-export async function receberArquivo(buffer, { nome, modificadoEm, origem }) {
+/* Recebe o arquivo enviado pelo computador (ou por um admin). Mesmo conteúdo = só registra o contato.
+   papel "historico": planilha de um mês anterior; entra só na evolução mensal. */
+export async function receberArquivo(buffer, { nome, modificadoEm, origem, papel = "atual" }) {
   if (!buffer?.length) throw new ErroPlanilha("Arquivo vazio.");
   if (buffer.length > TAMANHO_MAX) throw new ErroPlanilha("A planilha passa de 30 MB.");
   const hash = sha256(buffer);
+  if (papel === "historico") {
+    const nomeArq = nome || "planilha.xlsx";
+    if (estado.historico.get(nomeArq)?.hash === hash) { contato(origem); return { mudou: false, versao: estado.versao, hash }; }
+    const { indicadores } = await lerWorkbook(buffer);
+    if (!indicadores) throw new ErroPlanilha("Essa planilha não tem quadro de indicadores para o histórico.");
+    guardarHistorico(nomeArq, hash, indicadores);
+    estado.versao++;
+    eventos.emit("versao", estado.versao);
+    return { mudou: true, versao: estado.versao, hash };
+  }
   if (hash === estado.hash) { contato(origem); return { mudou: false, versao: estado.versao, hash }; }
   const lido = await lerWorkbook(buffer);
   const data = modificadoEm && !Number.isNaN(new Date(modificadoEm).getTime()) ? new Date(modificadoEm) : new Date();
